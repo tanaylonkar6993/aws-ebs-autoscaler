@@ -1,0 +1,136 @@
+#Agent DaemonSet
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: disk-agent
+  namespace: disk-autoscaler
+  labels:
+    app: disk-agent
+    component: agent 
+spec:
+  selector:
+    matchLabels:
+      app: disk-agent
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable:1
+
+  template:
+    metadata:
+      labels:
+        app: disk-agent
+        component: agent
+      annotations:
+        prometheus.io/scrape: "true"  #this tells prometheus to scrape this pod
+        prometheus.io/port: "8000" 
+        prometheus.io/path: "/metrics"
+    spec:
+      #-------------Run on every node including control-plane nodes--------
+
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+
+  # ── IRSA: maps this ServiceAccount to an IAM role via annotation ─────
+  # The IAM role needs: dynamodb:GetItem, dynamodb:PutItem, dynamodb:CreateTable
+
+      serviceAccountName: disk-agent-sa
+
+      #-----Containers------
+
+      containers:
+        - name: disk-agent
+          image: your-ecr-account.dkr.ecr.us-east-2.amazon.com/disk-agent:latest
+          imagePullPolicy: Always
+
+          args:
+            - "--mounts"
+            - "/host"
+            - "--threshold"
+            - "75"
+            - "--target"
+            - "70"
+            - "--interval"
+            - "30"
+            - "--cooldown"
+            - "21600"
+            - "--port"
+            - "8000"
+            - "--dynamodb-endpoint"
+            - ""
+
+          ports:
+            - name: metrics 
+              containerPort: 8000
+              protocol: TCP
+
+          #---Resource limits--------
+          #--Agent is a lightweight poller -- keep footprint tiny
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "200m"
+              memory: "128Mi"
+
+          #---Probes----------     
+          # Liveness: if /metrics stops responding, restart the container
+          livenessProbe:
+            httpGet:
+              path: /metrics
+              port: 8000
+            initialDelaySeconds: 10   #give python time to start
+            periodSeconds: 30
+            failureThreshold: 3
+
+          #Readiness: do not send traffic until metrics are up
+          readnessProbe:
+            httpGet:
+              path: /metrics
+              port: 8000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+
+          #---Environment-------
+
+          env:
+            - name: AWS_REGION
+              value: "us-east-2"   
+            - name : NODE_NAME  # injected from Kubernetes
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+
+          #---volume mounts---------
+          volumeMounts:
+            - name: host-root
+              mountPath: /host
+              readOnly: true
+
+          #---volume------
+          volumes:
+            - name: host-root
+              hostPath:
+                path: /
+                type: Directory
+
+          #--Scheduling--------------------
+          #--Run before regular workloads so disk is montored from node startuo
+          priorityClassName: system-node-critical
+
+
+--- 
+#---ServiceAccount with IRSA annotation
+#The eks.amazon.com/role-arn annotation is what links this SA to IAM role
+
+apiVersion: v1 
+kind: ServiceAccount
+metadata:
+  name: disk-agent-sa
+  namespace: disk-autoscaler
+  annotations:
+    eks.amazon.com/role-arn: arn:aws:iam:YOUR_ACCOUNT_ID:role/disk-agent-role
+

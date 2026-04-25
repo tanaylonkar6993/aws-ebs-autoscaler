@@ -1,0 +1,149 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: disk-orchestrator
+  namespace: disk-autoscaler
+  labels:
+    app: disk-orchestrator
+    component: orchestrator
+spec:
+  replicas: 2                    # minimum 2 for high availability
+  selector:
+    matchLabels:
+      app: disk-orchestrator
+
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0          # always keep 2 replicas alive during deploy
+      maxSurge: 1                # spin up 1 extra before killing old ones
+
+  template:
+    metadata:
+      labels:
+        app: disk-orchestrator
+        component: orchestrator
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+        prometheus.io/path: "/metrics"
+    spec:
+
+      serviceAccountName: disk-orchestrator-sa
+
+      containers:
+        - name: orchestrator
+          image: your-ecr-account.dkr.ecr.us-east-2.amazonaws.com/disk-orchestrator:latest
+          imagePullPolicy: Always
+
+          args:
+            - "--mounts"
+            - "/host"
+            - "--threshold"
+            - "75"
+            - "--target"
+            - "70"
+            - "--interval"
+            - "60"              # orchestrator polls slower — agent does the fast work
+            - "--sustained"
+            - "3"
+            - "--cooldown"
+            - "21600"
+            - "--port"
+            - "8000"
+            - "--no-dry-run"   # orchestrator is the one that actually calls ModifyVolume
+
+          ports:
+            - name: metrics
+              containerPort: 8000
+
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"        # more headroom — makes boto3 calls, waits for AWS
+              memory: "256Mi"
+
+          livenessProbe:
+            httpGet:
+              path: /metrics
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            failureThreshold: 3
+
+          readinessProbe:
+            httpGet:
+              path: /metrics
+              port: 8000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+
+          # ── Graceful shutdown ──────────────────────────────────────────
+          # Gives in-flight ModifyVolume calls time to complete before pod dies
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sleep", "10"]
+
+          env:
+            - name: AWS_REGION
+              value: "us-east-2"
+
+      # ── Anti-affinity ──────────────────────────────────────────────────────
+      # Spread the 2 orchestrator replicas across different nodes
+      # so a single node failure doesn't take down both
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: disk-orchestrator
+              topologyKey: kubernetes.io/hostname
+
+      terminationGracePeriodSeconds: 30
+
+---
+# HorizontalPodAutoscaler
+# Scales orchestrator pods between 2-5 based on CPU
+# Under heavy load (many mounts, frequent DynamoDB calls) it scales up automatically
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: disk-orchestrator-hpa
+  namespace: disk-autoscaler
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: disk-orchestrator
+  minReplicas: 2
+  maxReplicas: 5
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70    # scale up when avg CPU across pods > 70%
+
+---
+# ServiceAccount for orchestrator with IRSA
+# Needs broader permissions than agent — must call ec2:ModifyVolume
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: disk-orchestrator-sa
+  namespace: disk-autoscaler
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::YOUR_ACCOUNT_ID:role/disk-orchestrator-role
+
+---
+# Namespace for the entire autoscaler system
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: disk-autoscaler
+  labels:
+    name: disk-autoscaler
